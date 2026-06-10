@@ -98,6 +98,59 @@ Every rule evaluated against every transaction is logged in `rule_results` — c
 JSON-formatted logs throughout, designed for ingestion into CloudWatch or any log aggregation system.
 
 ---
+# Design Decisions
+
+## Data Model & Design Decisions
+
+The pipeline is built around 7 tables:
+
+```
+tenants → users → plaid_items → webhook_events → transactions → rule_results ← rules
+```
+
+### Multi-tenant isolation
+
+Every tenant-owned table (`users`, `plaid_items`, `transactions`, `rules`) carries an
+indexed `tenant_id` foreign key. All API queries filter by the tenant ID extracted from
+the JWT, so no request can ever read another tenant's data. A composite index on
+`transactions (tenant_id, date)` keeps the most common query — a tenant listing its
+transactions by date — fast as data grows.
+
+### Webhook reliability & async processing
+
+Incoming Plaid webhooks are persisted to `webhook_events` *before* any processing
+happens, then queued to AWS SQS. Each event tracks a status lifecycle
+(`received → queued → processing → processed | failed`), an `attempts` counter used by
+the worker's exponential backoff retry logic, and an `error_message` for failed events.
+A composite index on `(status, created_at)` lets the worker efficiently find unprocessed
+events. Because the raw payload is stored as JSONB, any event can be replayed — a worker
+crash never loses data.
+
+### Idempotency
+
+Webhooks can be delivered more than once and workers can retry. Two unique constraints
+make reprocessing safe:
+
+- `transactions.plaid_transaction_id` — a retried webhook can't insert duplicate
+  transactions.
+- `rule_results (rule_id, transaction_id)` — re-running rule evaluation can't create
+  duplicate results.
+
+### Configurable rules engine with audit trail
+
+Rules are stored as data, not code: `conditions` and `action` are JSONB documents that
+tenants manage via the API, so flagging/categorization logic changes without a deploy.
+Each evaluation writes a `rule_results` row containing a `rule_snapshot` — a frozen copy
+of the rule as it existed at evaluation time. Even if a tenant later edits or deletes a
+rule, the audit trail shows exactly which logic produced each result.
+
+### Security note
+
+Plaid `access_token` values are stored in plaintext because this project targets the
+Plaid Sandbox. In production these would be encrypted at rest (e.g. AWS KMS envelope
+encryption or pgcrypto) and never returned by the API.
+
+---
 
 ## Data model
 
